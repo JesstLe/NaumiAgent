@@ -63,7 +63,9 @@ def _worker(*, fixture, delivery_service, credential, journal, transport=None, *
         "journal_scan_limit": 10,
         "return_scan_limit": 10,
         "claim_lease_seconds": 3,
-        "result_timeout_seconds": 0.2,
+        # Real SQLite and mTLS receipts can outlast 200ms under coverage.
+        # Cover the 2s HTTP request while staying within the 3s claim lease.
+        "result_timeout_seconds": 2.8,
         "retry_base_seconds": 0.1,
         "retry_max_seconds": 1,
         "shutdown_drain_seconds": 1,
