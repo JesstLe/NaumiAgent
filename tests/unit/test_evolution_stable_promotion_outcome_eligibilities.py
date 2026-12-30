@@ -487,6 +487,19 @@ async def test_passing_population_creates_review_only_eligibility_and_revokes(
         outcome_service().record(decision_id=decision_view.decision.decision_id),
     )
     assert outcome_left == outcome_right
+    # Also cover a writer that first sees the already-committed pair.
+    replay = await outcome_service().record(decision_id=decision_view.decision.decision_id)
+    assert replay == outcome_left
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(
+            "SELECT count(*) FROM evolution_stable_promotion_outcomes WHERE decision_id = ?",
+            (decision_view.decision.decision_id,),
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT count(*) FROM evolution_stable_promotion_outcome_supersede_events "
+            "WHERE successor_outcome_id = ?",
+            (outcome_left.outcome.outcome_id,),
+        ).fetchone() == (1,)
     assert outcome_left.current_outcome == outcome_left.outcome
     assert outcome_left.promoted_outcome_authority
     assert outcome_left.promoted

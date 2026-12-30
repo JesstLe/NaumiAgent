@@ -246,6 +246,7 @@ class EvolutionStablePromotionOutcomeStore:
             async with aiosqlite.connect(self.db_path, timeout=5.0) as db:
                 db.row_factory = aiosqlite.Row
                 await _ensure_schema(db)
+                await db.execute("BEGIN")
                 outcome_row = await (
                     await db.execute(
                         "SELECT * FROM evolution_stable_promotion_outcomes WHERE outcome_id = ?",
@@ -272,57 +273,64 @@ class EvolutionStablePromotionOutcomeStore:
                 "Stable Promotion Outcome durable pair 损坏或无法读取。",
             ) from exc
 
-    async def head(
+    async def head_pair(
         self, *, workbench_session_id: str, workbench_proposal_id: str
-    ) -> EvolutionStablePromotionOutcome | None:
+    ) -> tuple[
+        EvolutionStablePromotionOutcome | None,
+        EvolutionStablePromotionOutcomeSupersedeEvent | None,
+    ]:
         if not self.db_path.is_file():
-            return None
+            return None, None
+        scope = (workbench_session_id, workbench_proposal_id)
         try:
             async with aiosqlite.connect(self.db_path, timeout=5.0) as db:
                 db.row_factory = aiosqlite.Row
                 await _ensure_schema(db)
-                row = await (
+                # A writer in another service may commit between the two reads.
+                await db.execute("BEGIN")
+                outcome = await (
                     await db.execute(
                         "SELECT * FROM evolution_stable_promotion_outcomes "
                         "WHERE workbench_session_id = ? AND workbench_proposal_id = ? "
                         "ORDER BY sequence DESC LIMIT 1",
-                        (workbench_session_id, workbench_proposal_id),
+                        scope,
                     )
                 ).fetchone()
-            return None if row is None else _row_outcome(row)
-        except EvolutionStablePromotionOutcomeError:
-            raise
-        except (aiosqlite.Error, OSError, TypeError, ValueError) as exc:
-            raise EvolutionStablePromotionOutcomeError(
-                "stable_promotion_outcome_store_corrupt",
-                "Stable Promotion Outcome head 损坏或无法读取。",
-            ) from exc
-
-    async def latest_event(
-        self, *, workbench_session_id: str, workbench_proposal_id: str
-    ) -> EvolutionStablePromotionOutcomeSupersedeEvent | None:
-        if not self.db_path.is_file():
-            return None
-        try:
-            async with aiosqlite.connect(self.db_path, timeout=5.0) as db:
-                db.row_factory = aiosqlite.Row
-                await _ensure_schema(db)
-                row = await (
+                event = await (
                     await db.execute(
                         "SELECT * FROM evolution_stable_promotion_outcome_supersede_events "
                         "WHERE workbench_session_id = ? AND workbench_proposal_id = ? "
                         "ORDER BY sequence DESC LIMIT 1",
-                        (workbench_session_id, workbench_proposal_id),
+                        scope,
                     )
                 ).fetchone()
-            return None if row is None else _row_event(row)
+            return (
+                None if outcome is None else _row_outcome(outcome),
+                None if event is None else _row_event(event),
+            )
         except EvolutionStablePromotionOutcomeError:
             raise
         except (aiosqlite.Error, OSError, TypeError, ValueError) as exc:
             raise EvolutionStablePromotionOutcomeError(
                 "stable_promotion_outcome_store_corrupt",
-                "Stable Promotion Supersede Event head 损坏或无法读取。",
+                "Stable Promotion Outcome 与 Event head 损坏或无法读取。",
             ) from exc
+
+    async def head(
+        self, *, workbench_session_id: str, workbench_proposal_id: str
+    ) -> EvolutionStablePromotionOutcome | None:
+        outcome, _ = await self.head_pair(
+            workbench_session_id=workbench_session_id, workbench_proposal_id=workbench_proposal_id
+        )
+        return outcome
+
+    async def latest_event(
+        self, *, workbench_session_id: str, workbench_proposal_id: str
+    ) -> EvolutionStablePromotionOutcomeSupersedeEvent | None:
+        _, event = await self.head_pair(
+            workbench_session_id=workbench_session_id, workbench_proposal_id=workbench_proposal_id
+        )
+        return event
 
     async def list_heads_by_session(
         self,
@@ -375,6 +383,7 @@ class EvolutionStablePromotionOutcomeStore:
             async with aiosqlite.connect(self.db_path, timeout=5.0) as db:
                 db.row_factory = aiosqlite.Row
                 await _ensure_schema(db)
+                await db.execute("BEGIN")
                 outcomes = await (
                     await db.execute(
                         "SELECT * FROM evolution_stable_promotion_outcomes "
@@ -567,11 +576,7 @@ class EvolutionStablePromotionOutcomeService:
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             decision, eligibility = await self._current_sources(decision_id)
-            head = await self.store.head(
-                workbench_session_id=decision.workbench_session_id,
-                workbench_proposal_id=decision.workbench_proposal_id,
-            )
-            previous_event = await self.store.latest_event(
+            head, previous_event = await self.store.head_pair(
                 workbench_session_id=decision.workbench_session_id,
                 workbench_proposal_id=decision.workbench_proposal_id,
             )
@@ -731,6 +736,20 @@ def build_stable_promotion_outcome_pair(
             "stable_promotion_outcome_head_mismatch",
             "Outcome 与 Supersede Event head 不一致。",
         )
+    if head is not None and head.decision_id == decision_item.decision_id:
+        if (
+            previous_event is None
+            or not _pair_matches(head, previous_event)
+            or head.decision_sha256 != decision_item.decision_sha256
+            or head.eligibility_id != eligibility_item.eligibility_id
+            or head.eligibility_sha256 != eligibility_item.eligibility_sha256
+        ):
+            raise EvolutionStablePromotionOutcomeError(
+                "stable_promotion_outcome_decision_conflict",
+                "同一 promote Decision 已绑定不同 Outcome。",
+            )
+        # The store still validates the durable chain and exact pair under BEGIN IMMEDIATE.
+        return head, previous_event
     sequence = 1 if head is None else head.sequence + 1
     previous_outcome_id = "" if head is None else head.outcome_id
     previous_outcome_sha = "" if head is None else head.outcome_sha256
