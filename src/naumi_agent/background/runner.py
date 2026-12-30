@@ -13,6 +13,7 @@ from typing import Any
 
 from naumi_agent.background.models import BackgroundStatus, BackgroundTask
 from naumi_agent.background.store import BackgroundTaskStore
+from naumi_agent.runtime.async_io import finish_on_cancel
 from naumi_agent.runtime.shell import (
     create_shell_process,
     pid_exists,
@@ -270,11 +271,10 @@ class BackgroundRunner:
         )
         try:
             try:
-                output_preview = await asyncio.wait_for(
-                    asyncio.shield(output_task),
-                    timeout=timeout_seconds,
-                )
-                await proc.wait()
+                # A child can close its output long before it exits.
+                async with asyncio.timeout(timeout_seconds):
+                    output_preview = await asyncio.shield(output_task)
+                    await proc.wait()
                 status = (
                     BackgroundStatus.COMPLETED
                     if proc.returncode == 0
@@ -425,12 +425,7 @@ def _finalize_output_file(output_file) -> None:
 
 
 async def _run_output_io(operation: Callable[..., Any], *args: Any) -> Any:
-    task = asyncio.create_task(asyncio.to_thread(operation, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
-        raise
+    return await finish_on_cancel(asyncio.to_thread(operation, *args))
 
 
 def _status_label(status: BackgroundStatus) -> str:

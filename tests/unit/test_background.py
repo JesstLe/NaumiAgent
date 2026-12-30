@@ -40,6 +40,22 @@ async def _wait_for_finished(runner: BackgroundRunner, task_id: str) -> None:
 
 class TestBackgroundRunner:
     @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX redirection")
+    async def test_timeout_still_applies_after_stdout_eof(
+        self, runner: BackgroundRunner,
+    ) -> None:
+        task = await runner.run("echo ready; exec 1>&- 2>&-; sleep 15", timeout_seconds=1)
+        try:
+            await _wait_for_finished(runner, task.id)
+            result = runner.get(task.id)
+            assert result is not None and result.status is BackgroundStatus.TIMED_OUT
+            assert "ready" in result.output_preview
+            assert task.id not in runner._watchers
+            assert task.id not in runner._processes
+        finally:
+            await runner.shutdown()
+
+    @pytest.mark.asyncio
     async def test_watcher_streams_large_output_to_disk_with_bounded_preview(
         self,
         runner: BackgroundRunner,
