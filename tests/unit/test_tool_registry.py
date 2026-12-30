@@ -1,9 +1,13 @@
 """工具系统单元测试."""
 
+import asyncio
 import shlex
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,6 +20,7 @@ from naumi_agent.tools.builtin import (
     GlobTool,
     GrepTool,
     ReadTool,
+    YamlMicroVerifyTool,
     YamlValidateTool,
     create_builtin_tools,
 )
@@ -227,7 +232,101 @@ class TestToolRegistry:
             tool.parse_arguments(None)
 
 
+class TestFileTransactions:
+    async def test_cancel_waits_for_active_write(self, tmp_path, monkeypatch) -> None:
+        tool = FileWriteTool(tmp_path)
+        started = threading.Event()
+        release = threading.Event()
+        original = tool._execute_sync
+
+        def delayed_write(**kwargs):
+            started.set()
+            assert release.wait(5)
+            return original(**kwargs)
+
+        monkeypatch.setattr(tool, "_execute_sync", delayed_write)
+        task = asyncio.create_task(tool.execute(path="note.txt", content="old"))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await FileWriteTool(tmp_path).execute(path="note.txt", content="new")
+        assert (tmp_path / "note.txt").read_text() == "new"
+
+    async def test_two_edits_serialize_on_resolved_path(self, tmp_path) -> None:
+        target = tmp_path / "edit.txt"
+        target.write_text("left right")
+        target.chmod(0o750)
+        mode = target.stat().st_mode
+        results = await asyncio.gather(
+            FileEditTool(tmp_path).execute(path="./edit.txt", old_text="left", new_text="a"),
+            FileEditTool(tmp_path).execute(path=str(target), old_text="right", new_text="b"),
+        )
+        assert all("已编辑" in result for result in results)
+        assert target.read_text() == "a b"
+        assert target.stat().st_mode == mode
+
+    async def test_replace_error_leaves_original_and_no_staging_file(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        target = tmp_path / "note.txt"
+        target.write_text("before")
+
+        def reject_replace(src, dst):
+            assert Path(src).parent == target.parent
+            assert target.read_text() == "before"
+            raise OSError("replace failed")
+
+        monkeypatch.setattr("naumi_agent.tools.builtin.os.replace", reject_replace)
+        result = await FileWriteTool(tmp_path).execute(path="note.txt", content="after")
+        assert "replace failed" in result
+        assert target.read_text() == "before"
+        assert list(tmp_path.iterdir()) == [target]
+
+
 class TestGlobGrepReadTools:
+    async def test_builtin_file_tools_do_not_block_event_loop(self, tmp_path) -> None:
+        event_loop_thread = threading.get_ident()
+        worker_threads: set[int] = set()
+
+        def slow_execute_sync(**kwargs) -> str:
+            worker_threads.add(threading.get_ident())
+            time.sleep(0.25)
+            return "done"
+
+        invocations: list[tuple[Any, dict[str, Any]]] = [
+            (GlobTool(workspace_root=tmp_path), {"pattern": "**/*.py"}),
+            (GrepTool(workspace_root=tmp_path), {"pattern": "needle"}),
+            (FileReadTool(workspace_root=tmp_path), {"path": "file.txt"}),
+            (FileWriteTool(workspace_root=tmp_path), {"path": "file.txt", "content": "x"}),
+            (
+                FileEditTool(workspace_root=tmp_path),
+                {"path": "file.txt", "old_text": "x", "new_text": "y"},
+            ),
+        ]
+        for tool, _ in invocations:
+            tool._execute_sync = slow_execute_sync
+
+        started = time.perf_counter()
+        pending = [
+            asyncio.create_task(tool.execute(**arguments))
+            for tool, arguments in invocations
+        ]
+        await asyncio.sleep(0.02)
+
+        assert time.perf_counter() - started < 0.2
+        assert all(not task.done() for task in pending)
+        assert await asyncio.gather(*pending) == ["done"] * len(invocations)
+        assert len(worker_threads) >= 2
+        assert event_loop_thread not in worker_threads
+
     async def test_glob_finds_multiple_paths_by_pattern(self, tmp_path) -> None:
         (tmp_path / "site").mkdir()
         (tmp_path / "site" / "index.html").write_text("<h1>Site</h1>")
@@ -530,6 +629,51 @@ class TestYamlValidateTool:
 
         assert tool.metadata.read_only
         assert tool.metadata.path_argument_names == ("file_path",)
+
+    async def test_micro_verify_uses_safe_in_process_parser(self, tmp_path) -> None:
+        valid = tmp_path / "valid.yaml"
+        invalid = tmp_path / "invalid.yaml"
+        valid.write_text("service:\n  enabled: true\n", encoding="utf-8")
+        invalid.write_text("service: [\n", encoding="utf-8")
+        tool = YamlMicroVerifyTool()
+
+        assert await tool.execute(file_path=str(valid)) == "YAML_SYNTAX_OK"
+        assert await tool.execute(file_path=str(invalid)) == "YAML_SYNTAX_FAIL"
+
+    async def test_validate_and_micro_verify_share_parser(self, tmp_path) -> None:
+        target = tmp_path / "config.yaml"
+        target.write_text("items:\n  - one\n", encoding="utf-8")
+
+        verbose = await YamlValidateTool().execute(file_path=str(target))
+        compact = await YamlMicroVerifyTool().execute(file_path=str(target))
+
+        assert verbose == f"YAML 语法校验通过：{target}"
+        assert compact == "YAML_SYNTAX_OK"
+
+    async def test_yaml_parsing_does_not_block_event_loop(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from naumi_agent.tools import builtin
+
+        target = tmp_path / "config.yaml"
+        target.write_text("enabled: true\n", encoding="utf-8")
+        event_loop_thread = threading.get_ident()
+        parser_threads: list[int] = []
+
+        def slow_load_yaml_file(file_path: str, *, encoding: str = "utf-8") -> None:
+            parser_threads.append(threading.get_ident())
+            time.sleep(0.25)
+
+        monkeypatch.setattr(builtin, "_load_yaml_file", slow_load_yaml_file)
+        pending = asyncio.create_task(
+            YamlMicroVerifyTool().execute(file_path=str(target))
+        )
+        await asyncio.sleep(0.02)
+
+        assert not pending.done()
+        assert await pending == "YAML_SYNTAX_OK"
+        assert parser_threads
+        assert event_loop_thread not in parser_threads
 
 
 def _python_command(script: str) -> str:

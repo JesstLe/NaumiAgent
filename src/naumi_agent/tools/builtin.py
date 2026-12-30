@@ -6,10 +6,15 @@ import asyncio
 import fnmatch
 import os
 import re
+import stat
 import tempfile
+import threading
+from _thread import LockType
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
+from naumi_agent.runtime.async_io import finish_on_cancel
 from naumi_agent.runtime.shell import create_shell_process, terminate_process_tree
 from naumi_agent.runtime.shell_output import (
     ShellOutputArtifact,
@@ -36,6 +41,13 @@ def _is_relative_to(path: Path, root: Path) -> bool:
 
 def _relative_workspace_path(path: Path, workspace_root: Path) -> str:
     return path.relative_to(workspace_root).as_posix()
+
+
+def _load_yaml_file(file_path: str, *, encoding: str = "utf-8") -> None:
+    import yaml
+
+    with Path(file_path).open(encoding=encoding) as handle:
+        yaml.safe_load(handle)
 
 
 def _has_ignored_path_part(path: Path, workspace_root: Path, *, include_hidden: bool) -> bool:
@@ -164,6 +176,22 @@ class GlobTool(Tool):
         include_hidden: bool = False,
         **kwargs: Any,
     ) -> str:
+        return await asyncio.to_thread(
+            self._execute_sync,
+            pattern=pattern,
+            directory=directory,
+            limit=limit,
+            include_hidden=include_hidden,
+        )
+
+    def _execute_sync(
+        self,
+        *,
+        pattern: str,
+        directory: str = ".",
+        limit: int = 100,
+        include_hidden: bool = False,
+    ) -> str:
         normalized_pattern = str(pattern or "").strip()
         if not normalized_pattern:
             return "Error: pattern 不能为空。"
@@ -287,6 +315,28 @@ class GrepTool(Tool):
         case_sensitive: bool = False,
         max_matches: int = 50,
         **kwargs: Any,
+    ) -> str:
+        return await asyncio.to_thread(
+            self._execute_sync,
+            pattern=pattern,
+            path=path,
+            glob=glob,
+            file_type=file_type,
+            literal=literal,
+            case_sensitive=case_sensitive,
+            max_matches=max_matches,
+        )
+
+    def _execute_sync(
+        self,
+        *,
+        pattern: str,
+        path: str = ".",
+        glob: str | None = None,
+        file_type: str | None = None,
+        literal: bool = False,
+        case_sensitive: bool = False,
+        max_matches: int = 50,
     ) -> str:
         raw_pattern = str(pattern or "")
         if not raw_pattern:
@@ -436,7 +486,17 @@ class FileReadTool(Tool):
             "required": ["path"],
         }
 
-    async def execute(self, *, path: str, offset: int = 0, limit: int = -1, **kwargs: Any) -> str:
+    async def execute(
+        self, *, path: str, offset: int = 0, limit: int = -1, **kwargs: Any,
+    ) -> str:
+        return await asyncio.to_thread(
+            self._execute_sync,
+            path=path,
+            offset=offset,
+            limit=limit,
+        )
+
+    def _execute_sync(self, *, path: str, offset: int = 0, limit: int = -1) -> str:
         resolved = _resolve_workspace_path(path, self._workspace_root)
         if not resolved.is_file():
             return f"Error: File not found: {path} (resolved: {resolved})"
@@ -482,6 +542,37 @@ class ReadTool(FileReadTool):
         )
 
 
+_file_locks: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
+_file_locks_guard = threading.Lock()
+
+
+def _file_lock(resolved: Path) -> LockType:
+    # All tool instances share locks. Idle paths do not accumulate in the registry.
+    with _file_locks_guard:
+        return _file_locks.setdefault(resolved, threading.Lock())
+
+
+def _replace_text(target: Path, content: str) -> None:
+    """Stage beside the target so a failed write cannot truncate the original."""
+    mode = None
+    if target.exists():
+        if not os.access(target, os.W_OK):
+            raise PermissionError(f"文件不可写：{target}")
+        mode = stat.S_IMODE(target.stat().st_mode) & 0o777
+    staged = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=target.parent, delete=False,
+    )
+    try:
+        with staged:
+            staged.write(content)
+        if mode is not None:
+            os.chmod(staged.name, mode)
+        os.replace(staged.name, target)
+    except BaseException:
+        Path(staged.name).unlink(missing_ok=True)
+        raise
+
+
 class FileWriteTool(Tool):
     """写入文件."""
 
@@ -522,9 +613,17 @@ class FileWriteTool(Tool):
         }
 
     async def execute(self, *, path: str, content: str, **kwargs: Any) -> str:
-        resolved = _resolve_workspace_path(path, self._workspace_root)
-        is_new = not resolved.is_file()
+        return await finish_on_cancel(
+            asyncio.to_thread(self._execute_sync, path=path, content=content)
+        )
 
+    def _execute_sync(self, *, path: str, content: str) -> str:
+        resolved = _resolve_workspace_path(path, self._workspace_root)
+        with _file_lock(resolved):
+            return self._write_locked(resolved, path, content)
+
+    def _write_locked(self, resolved: Path, path: str, content: str) -> str:
+        is_new = not resolved.is_file()
         try:
             old_content = ""
             if not is_new:
@@ -532,8 +631,9 @@ class FileWriteTool(Tool):
                     old_content = f.read()
 
             resolved.parent.mkdir(parents=True, exist_ok=True)
-            with resolved.open("w", encoding="utf-8") as f:
-                f.write(content)
+            if not is_new and old_content == content:
+                return f"ℹ️ {resolved} 内容未变化"
+            _replace_text(resolved, content)
 
             lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
 
@@ -543,9 +643,6 @@ class FileWriteTool(Tool):
                     f"✅ 已创建 {resolved} ({lines} 行, {len(content)} 字符)\n\n"
                     f"```{self._guess_lang(path)}\n{preview}\n```"
                 )
-
-            if old_content == content:
-                return f"ℹ️ {resolved} 内容未变化"
 
             diff = self._make_diff(old_content, content, str(resolved))
             return (
@@ -648,8 +745,17 @@ class FileEditTool(Tool):
         }
 
     async def execute(self, *, path: str, old_text: str, new_text: str, **kwargs: Any) -> str:
-        resolved = _resolve_workspace_path(path, self._workspace_root)
+        return await finish_on_cancel(
+            asyncio.to_thread(self._execute_sync, path=path, old_text=old_text, new_text=new_text)
+        )
 
+    def _execute_sync(self, *, path: str, old_text: str, new_text: str) -> str:
+        resolved = _resolve_workspace_path(path, self._workspace_root)
+        with _file_lock(resolved):
+            return self._edit_locked(resolved, path, old_text, new_text)
+
+    @staticmethod
+    def _edit_locked(resolved: Path, path: str, old_text: str, new_text: str) -> str:
         if not resolved.is_file():
             return f"Error: File not found: {path} (resolved: {resolved})"
 
@@ -667,8 +773,7 @@ class FileEditTool(Tool):
                 )
 
             new_content = content.replace(old_text, new_text, 1)
-            with resolved.open("w", encoding="utf-8") as f:
-                f.write(new_content)
+            _replace_text(resolved, new_content)
 
             diff = FileWriteTool._make_diff(content, new_content, str(resolved))
             return (
@@ -685,10 +790,7 @@ class YamlMicroVerifyTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
-            "语法级微验证：使用最小化 Python 3 命令做 YAML 加载测试，"
-            "仅输出极简标记；若 Python 环境异常，则降级为 ruby -ryaml 验证"
-        )
+        return "语法级微验证：安全加载 YAML，仅输出极简结果标记"
 
     @property
     def metadata(self) -> ToolMetadata:
@@ -713,34 +815,12 @@ class YamlMicroVerifyTool(Tool):
         }
 
     async def execute(self, *, file_path: str, **kwargs: Any) -> str:
-        python_code = (
-            "import sys, yaml; "
-            "yaml.safe_load(open(sys.argv[1], encoding='utf-8')); "
-            "print('OK')"
-        )
-        proc = await asyncio.create_subprocess_exec(
-            "python3",
-            "-c",
-            python_code,
-            file_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        stdout, _ = await proc.communicate()
-        if stdout.decode().strip() == "OK":
+        try:
+            await asyncio.to_thread(_load_yaml_file, file_path)
+        except Exception:
+            return "YAML_SYNTAX_FAIL"
+        else:
             return "YAML_SYNTAX_OK"
-
-        proc = await asyncio.create_subprocess_exec(
-            "ruby",
-            "-ryaml",
-            "-e",
-            "YAML.load_file(ARGV[0]); puts 'OK'",
-            file_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        stdout, _ = await proc.communicate()
-        return "YAML_SYNTAX_OK" if stdout.decode().strip() == "OK" else "YAML_SYNTAX_FAIL"
 
 
 class BashRunTool(Tool):
@@ -991,13 +1071,14 @@ class YamlValidateTool(Tool):
         }
 
     async def execute(self, *, file_path, encoding='utf-8', **kwargs):
-        import os
-        if not os.path.isfile(file_path):
+        if not Path(file_path).is_file():
             return f'错误：文件不存在 {file_path}'
         try:
-            import yaml
-            with open(file_path, encoding=encoding) as f:
-                yaml.safe_load(f)
+            await asyncio.to_thread(
+                _load_yaml_file,
+                file_path,
+                encoding=encoding,
+            )
             return f'YAML 语法校验通过：{file_path}'
         except ImportError:
             return '错误：未安装 PyYAML，请执行 pip install pyyaml'
