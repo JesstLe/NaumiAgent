@@ -232,6 +232,65 @@ class TestToolRegistry:
             tool.parse_arguments(None)
 
 
+class TestFileTransactions:
+    async def test_cancel_waits_for_active_write(self, tmp_path, monkeypatch) -> None:
+        tool = FileWriteTool(tmp_path)
+        started = threading.Event()
+        release = threading.Event()
+        original = tool._execute_sync
+
+        def delayed_write(**kwargs):
+            started.set()
+            assert release.wait(5)
+            return original(**kwargs)
+
+        monkeypatch.setattr(tool, "_execute_sync", delayed_write)
+        task = asyncio.create_task(tool.execute(path="note.txt", content="old"))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await FileWriteTool(tmp_path).execute(path="note.txt", content="new")
+        assert (tmp_path / "note.txt").read_text() == "new"
+
+    async def test_two_edits_serialize_on_resolved_path(self, tmp_path) -> None:
+        target = tmp_path / "edit.txt"
+        target.write_text("left right")
+        target.chmod(0o750)
+        mode = target.stat().st_mode
+        results = await asyncio.gather(
+            FileEditTool(tmp_path).execute(path="./edit.txt", old_text="left", new_text="a"),
+            FileEditTool(tmp_path).execute(path=str(target), old_text="right", new_text="b"),
+        )
+        assert all("已编辑" in result for result in results)
+        assert target.read_text() == "a b"
+        assert target.stat().st_mode == mode
+
+    async def test_replace_error_leaves_original_and_no_staging_file(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        target = tmp_path / "note.txt"
+        target.write_text("before")
+
+        def reject_replace(src, dst):
+            assert Path(src).parent == target.parent
+            assert target.read_text() == "before"
+            raise OSError("replace failed")
+
+        monkeypatch.setattr("naumi_agent.tools.builtin.os.replace", reject_replace)
+        result = await FileWriteTool(tmp_path).execute(path="note.txt", content="after")
+        assert "replace failed" in result
+        assert target.read_text() == "before"
+        assert list(tmp_path.iterdir()) == [target]
+
+
 class TestGlobGrepReadTools:
     async def test_builtin_file_tools_do_not_block_event_loop(self, tmp_path) -> None:
         event_loop_thread = threading.get_ident()

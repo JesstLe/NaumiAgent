@@ -6,10 +6,15 @@ import asyncio
 import fnmatch
 import os
 import re
+import stat
 import tempfile
+import threading
+from _thread import LockType
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
+from naumi_agent.runtime.async_io import finish_on_cancel
 from naumi_agent.runtime.shell import create_shell_process, terminate_process_tree
 from naumi_agent.runtime.shell_output import (
     ShellOutputArtifact,
@@ -537,6 +542,37 @@ class ReadTool(FileReadTool):
         )
 
 
+_file_locks: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
+_file_locks_guard = threading.Lock()
+
+
+def _file_lock(resolved: Path) -> LockType:
+    # All tool instances share locks. Idle paths do not accumulate in the registry.
+    with _file_locks_guard:
+        return _file_locks.setdefault(resolved, threading.Lock())
+
+
+def _replace_text(target: Path, content: str) -> None:
+    """Stage beside the target so a failed write cannot truncate the original."""
+    mode = None
+    if target.exists():
+        if not os.access(target, os.W_OK):
+            raise PermissionError(f"文件不可写：{target}")
+        mode = stat.S_IMODE(target.stat().st_mode) & 0o777
+    staged = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=target.parent, delete=False,
+    )
+    try:
+        with staged:
+            staged.write(content)
+        if mode is not None:
+            os.chmod(staged.name, mode)
+        os.replace(staged.name, target)
+    except BaseException:
+        Path(staged.name).unlink(missing_ok=True)
+        raise
+
+
 class FileWriteTool(Tool):
     """写入文件."""
 
@@ -577,16 +613,17 @@ class FileWriteTool(Tool):
         }
 
     async def execute(self, *, path: str, content: str, **kwargs: Any) -> str:
-        return await asyncio.to_thread(
-            self._execute_sync,
-            path=path,
-            content=content,
+        return await finish_on_cancel(
+            asyncio.to_thread(self._execute_sync, path=path, content=content)
         )
 
     def _execute_sync(self, *, path: str, content: str) -> str:
         resolved = _resolve_workspace_path(path, self._workspace_root)
-        is_new = not resolved.is_file()
+        with _file_lock(resolved):
+            return self._write_locked(resolved, path, content)
 
+    def _write_locked(self, resolved: Path, path: str, content: str) -> str:
+        is_new = not resolved.is_file()
         try:
             old_content = ""
             if not is_new:
@@ -594,8 +631,9 @@ class FileWriteTool(Tool):
                     old_content = f.read()
 
             resolved.parent.mkdir(parents=True, exist_ok=True)
-            with resolved.open("w", encoding="utf-8") as f:
-                f.write(content)
+            if not is_new and old_content == content:
+                return f"ℹ️ {resolved} 内容未变化"
+            _replace_text(resolved, content)
 
             lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
 
@@ -605,9 +643,6 @@ class FileWriteTool(Tool):
                     f"✅ 已创建 {resolved} ({lines} 行, {len(content)} 字符)\n\n"
                     f"```{self._guess_lang(path)}\n{preview}\n```"
                 )
-
-            if old_content == content:
-                return f"ℹ️ {resolved} 内容未变化"
 
             diff = self._make_diff(old_content, content, str(resolved))
             return (
@@ -710,16 +745,17 @@ class FileEditTool(Tool):
         }
 
     async def execute(self, *, path: str, old_text: str, new_text: str, **kwargs: Any) -> str:
-        return await asyncio.to_thread(
-            self._execute_sync,
-            path=path,
-            old_text=old_text,
-            new_text=new_text,
+        return await finish_on_cancel(
+            asyncio.to_thread(self._execute_sync, path=path, old_text=old_text, new_text=new_text)
         )
 
     def _execute_sync(self, *, path: str, old_text: str, new_text: str) -> str:
         resolved = _resolve_workspace_path(path, self._workspace_root)
+        with _file_lock(resolved):
+            return self._edit_locked(resolved, path, old_text, new_text)
 
+    @staticmethod
+    def _edit_locked(resolved: Path, path: str, old_text: str, new_text: str) -> str:
         if not resolved.is_file():
             return f"Error: File not found: {path} (resolved: {resolved})"
 
@@ -737,8 +773,7 @@ class FileEditTool(Tool):
                 )
 
             new_content = content.replace(old_text, new_text, 1)
-            with resolved.open("w", encoding="utf-8") as f:
-                f.write(new_content)
+            _replace_text(resolved, new_content)
 
             diff = FileWriteTool._make_diff(content, new_content, str(resolved))
             return (
