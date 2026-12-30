@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,7 +105,10 @@ from naumi_agent.harness.sandbox_checks import (
     HarnessSandboxCheckResult,
     HarnessSandboxCheckStatus,
 )
-from naumi_agent.harness.sandbox_request import capture_clean_revision
+from naumi_agent.harness.sandbox_request import (
+    HarnessSandboxEvalRequestError,
+    capture_clean_revision,
+)
 from naumi_agent.harness.store import HarnessStore
 from naumi_agent.orchestrator.engine import AgentEngine
 from naumi_agent.safety.permissions import PermissionMode
@@ -1874,7 +1878,10 @@ async def _ready_sandbox_request_fixture(tmp_path: Path):
 
 def _commit_sandbox_request_fixture(workspace: Path) -> tuple[str, str]:
     (workspace / ".gitignore").write_text(
-        "evolution.db\nharness.db\n.naumi/\n__pycache__/\n",
+        # Only fixture-owned SQLite state is outside the candidate revision.
+        "/evolution.db\n/evolution.db-journal\n/evolution.db-wal\n/evolution.db-shm\n"
+        "/harness.db\n/harness.db-journal\n/harness.db-wal\n/harness.db-shm\n"
+        ".naumi/\n__pycache__/\n",
         encoding="utf-8",
     )
     commands = (
@@ -1893,6 +1900,28 @@ def _commit_sandbox_request_fixture(workspace: Path) -> tuple[str, str]:
         )
     _, revision, tree_sha256 = capture_clean_revision(workspace)
     return revision, tree_sha256
+
+
+@pytest.mark.parametrize("database", ["evolution.db", "harness.db"])
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_sandbox_fixture_preserves_revision_during_sqlite_writes(
+    tmp_path: Path, database: str, mode: str,
+) -> None:
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text("value = 1\n")
+    committed = _commit_sandbox_request_fixture(tmp_path)
+    with closing(sqlite3.connect(tmp_path / database)) as db:
+        assert db.execute(f"PRAGMA journal_mode={mode}").fetchone() == (mode,)
+        db.execute("CREATE TABLE records (value INTEGER)")
+        db.execute("INSERT INTO records VALUES (1)")
+        # Check while SQLite still has an open transaction, as with competing compiles.
+        sidecars = ["-journal"] if mode == "delete" else ["-wal", "-shm"]
+        assert all((tmp_path / (database + suffix)).is_file() for suffix in sidecars)
+        assert capture_clean_revision(tmp_path)[1:] == committed
+        candidate.write_text("value = 2\n")
+        with pytest.raises(HarnessSandboxEvalRequestError) as exc:
+            capture_clean_revision(tmp_path)
+        assert exc.value.code == "sandbox_request_worktree_dirty"
 
 
 @pytest.mark.asyncio
