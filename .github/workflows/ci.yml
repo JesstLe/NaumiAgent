@@ -67,6 +67,8 @@ jobs:
           name: coverage-shard-${{ matrix.shard }}
           path: .coverage.shard-${{ matrix.shard }}
           include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 9
           retention-days: 1
 
   test:
@@ -86,6 +88,12 @@ jobs:
           merge-multiple: true
       - name: Combine coverage
         run: |
+          for shard in {0..11}; do
+            test -s "coverage-data/.coverage.shard-$shard" || {
+              echo "::error::Missing coverage for shard $shard"
+              exit 1
+            }
+          done
           python -m coverage combine coverage-data
           python -m coverage report --fail-under=50
 
