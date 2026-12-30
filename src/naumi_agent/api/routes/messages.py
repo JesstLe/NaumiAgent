@@ -49,6 +49,7 @@ from naumi_agent.runs.store import (
     SourceReferenceRecord,
 )
 from naumi_agent.runs.tool_evidence import tool_end_status, tool_metadata, tool_output
+from naumi_agent.runtime.async_io import finish_on_cancel
 from naumi_agent.streaming.events import EventType, StreamEvent, StreamEventSink
 
 router = APIRouter(tags=["sessions", "messages"])
@@ -529,7 +530,11 @@ async def upload_chat_source(
     target_path = upload_dir / f"{source_id}{suffix}"
 
     try:
-        await asyncio.to_thread(_persist_chat_upload, file.file, target_path)
+        await finish_on_cancel(asyncio.to_thread(_persist_chat_upload, file.file, target_path))
+    except asyncio.CancelledError:
+        # The worker has finished its rename or removed the incomplete staging file.
+        target_path.unlink(missing_ok=True)
+        raise
     except _ChatSourceTooLargeError as exc:
         limit_mb = MAX_CHAT_SOURCE_BYTES // (1024 * 1024)
         raise HTTPException(
@@ -539,25 +544,27 @@ async def upload_chat_source(
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save file: {exc}") from exc
 
-    try:
-        relative_path = str(target_path.resolve().relative_to(workspace_root))
-    except ValueError as exc:
-        raise HTTPException(status_code=500, detail="Upload path is outside workspace") from exc
-
-    try:
-        source = await _chat_run_store(request).add_source(
-            session_id=session_id,
-            kind="file",
-            title=original_name,
-            path=relative_path,
-            source_id=source_id,
-        )
-    except Exception:
+    async def register() -> SourceReferenceRecord:
         try:
+            try:
+                relative_path = str(target_path.resolve().relative_to(workspace_root))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=500, detail="Upload path is outside workspace"
+                ) from exc
+            return await _chat_run_store(request).add_source(
+                session_id=session_id,
+                kind="file",
+                title=original_name,
+                path=relative_path,
+                source_id=source_id,
+            )
+        except (Exception, asyncio.CancelledError):
             await asyncio.to_thread(target_path.unlink, missing_ok=True)
-        except OSError:
-            pass
-        raise
+            raise
+
+    # Once registration starts, let it commit or clean up before acknowledging cancellation.
+    source = await finish_on_cancel(register())
     return ChatSourceReferenceResponse(
         id=source.id,
         kind=source.kind,

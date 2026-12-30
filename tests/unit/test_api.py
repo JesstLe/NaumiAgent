@@ -1250,6 +1250,79 @@ class TestMessageRoutes:
         assert list(upload_dir.iterdir()) == []
 
     @pytest.mark.asyncio
+    async def test_cancel_upload_drains_worker_and_removes_unregistered_file(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        engine = _FakeEngine()
+        engine.workspace_root = tmp_path
+        store = ChatRunStore(tmp_path / "chat-runs.db")
+        store.add_source = AsyncMock()
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        persist = message_routes._persist_chat_upload
+
+        def delayed_persist(source, target_path):
+            started.set()
+            try:
+                assert release.wait(5)
+                persist(source, target_path)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(message_routes, "_persist_chat_upload", delayed_persist)
+        pending = asyncio.create_task(
+            upload_chat_source(
+                "sess_1", _fake_request(engine, store),
+                file=UploadFile(filename="note.txt", file=BytesIO(b"data")), auth="test",
+            )
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            pending.cancel()
+            await asyncio.sleep(0)
+            pending.cancel()
+            await asyncio.sleep(0)
+            assert not pending.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert await asyncio.to_thread(finished.wait, 3)
+        store.add_source.assert_not_awaited()
+        assert not list((tmp_path / ".naumi" / "uploads" / "sess_1").iterdir())
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_upload_registration_preserves_commit(self, tmp_path) -> None:
+        engine = _FakeEngine()
+        engine.workspace_root = tmp_path
+        store = ChatRunStore(tmp_path / "chat-runs.db")
+        register = store.add_source
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed_registration(**kwargs):
+            started.set()
+            await release.wait()
+            return await register(**kwargs)
+
+        store.add_source = delayed_registration
+        pending = asyncio.create_task(
+            upload_chat_source(
+                "sess_1", _fake_request(engine, store),
+                file=UploadFile(filename="note.txt", file=BytesIO(b"data")), auth="test",
+            )
+        )
+        await asyncio.wait_for(started.wait(), 3)
+        pending.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        source, = await store.list_sources("sess_1")
+        assert (tmp_path / source.path).read_bytes() == b"data"
+
+    @pytest.mark.asyncio
     async def test_upload_source_does_not_block_event_loop(
         self, tmp_path, monkeypatch
     ) -> None:
