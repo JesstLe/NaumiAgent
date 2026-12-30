@@ -265,8 +265,9 @@ class ChatEnvironmentCollector:
         stats: tuple[int, int] = (0, 0),
     ) -> GitDiffFile:
         if untracked:
-            patch, additions, deletions = await self._untracked_patch_and_stats(path)
-            patch_truncated = False
+            patch, additions, deletions, patch_truncated = await self._untracked_patch_and_stats(
+                path
+            )
         elif stage == "staged":
             patch, patch_truncated = await self._git_patch(
                 "diff", "--no-ext-diff", "--no-textconv", "--cached", "--", path
@@ -292,7 +293,7 @@ class ChatEnvironmentCollector:
             ),
         )
 
-    async def _untracked_patch_and_stats(self, path: str) -> tuple[str, int, int]:
+    async def _untracked_patch_and_stats(self, path: str) -> tuple[str, int, int, bool]:
         """Read an untracked text file once for both patch content and stats."""
         target = self._workspace_root / path
         return await asyncio.to_thread(_read_untracked_patch_and_stats, target)
@@ -440,26 +441,43 @@ def _safe_command_summary(command: str, *, max_chars: int = 200) -> str:
     return summary if len(summary) <= max_chars else summary[: max_chars - 1] + "…"
 
 
-def _read_untracked_patch_and_stats(target: Path) -> tuple[str, int, int]:
+def _read_untracked_patch_and_stats(
+    target: Path, *, max_bytes: int = _GIT_PATCH_MAX_BYTES
+) -> tuple[str, int, int, bool]:
+    """Count every line but retain only a bounded UTF-8 patch prefix."""
+    prefix = bytearray()
+    additions = 0
+    at_line_start = True
     try:
-        if target.is_file() and target.stat().st_size <= 1_000_000:
-            text = target.read_text(encoding="utf-8", errors="replace")
-            lines = text.splitlines()
-            patch = "".join(f"+{line}\n" for line in lines) + "\n"
-            return patch, len(lines), 0
-    except (OSError, UnicodeError):
-        pass
-    return "", 0, 0
+        if target.is_symlink() or not target.is_file():
+            return "", 0, 0, False
+        with target.open(encoding="utf-8", errors="replace") as source:
+            while chunk := source.read(64 * 1024):
+                if "\0" in chunk:
+                    return "", 0, 0, False
+                additions += chunk.count("\n")
+                if len(prefix) <= max_bytes and max_bytes:
+                    # Prefix each line once, including lines spanning several chunks.
+                    body = chunk.removesuffix("\n").replace("\n", "\n+")
+                    part = ("+" if at_line_start else "") + body
+                    if chunk.endswith("\n"):
+                        part += "\n"
+                    prefix.extend(part.encode("utf-8")[: max_bytes + 1 - len(prefix)])
+                at_line_start = chunk.endswith("\n")
+    except OSError:
+        return "", 0, 0, False
+    if not at_line_start:
+        additions += 1
+        prefix.extend(b"\n")
+    if additions:
+        prefix.extend(b"\n")
+    patch = prefix[:max_bytes].decode("utf-8", errors="ignore")
+    return patch, additions, 0, len(prefix) > max_bytes
 
 
 def _read_untracked_stats(target: Path) -> tuple[int, int]:
-    try:
-        if target.is_file() and target.stat().st_size <= 1_000_000:
-            with target.open("r", encoding="utf-8", errors="replace") as handle:
-                return sum(1 for _line in handle), 0
-    except (OSError, UnicodeError):
-        pass
-    return 0, 0
+    _, additions, deletions, _ = _read_untracked_patch_and_stats(target, max_bytes=0)
+    return additions, deletions
 
 
 def _apply_patch_budget(

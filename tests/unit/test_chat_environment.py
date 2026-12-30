@@ -243,7 +243,7 @@ async def test_collect_diff_bounds_total_patch_payload(tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial")
     for index in range(9):
-        (repo / f"large-{index}.txt").write_text("x" * 600_000, encoding="utf-8")
+        (repo / f"large-{index}.txt").write_text("x" * 1_200_000, encoding="utf-8")
 
     diff = await ChatEnvironmentCollector(
         workspace_root=repo,
@@ -260,6 +260,28 @@ async def test_collect_diff_bounds_total_patch_payload(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_untracked_large_text_counts_lines_past_utf8_prefix(tmp_path: Path) -> None:
+    text = "测" * 400_000 + "\r\nsecond\nlast"
+    (tmp_path / "notes.txt").write_bytes(text.encode())
+    collector = ChatEnvironmentCollector(
+        workspace_root=tmp_path,
+        background_store=BackgroundTaskStore(tmp_path / "background"),
+        chat_run_store=ChatRunStore(tmp_path / "runs.db"),
+    )
+    item = await collector._collect_file_diff("notes.txt", "A", "untracked", untracked=True)
+    assert item.patch_truncated and "512 KiB" in item.patch_notice
+    assert item.additions == 3 and item.deletions == 0
+    assert item.patch == "+" + "测" * ((chat_environment._GIT_PATCH_MAX_BYTES - 1) // 3)
+
+
+@pytest.mark.parametrize("content", [b"first\n\0second", b"x" * 600_000 + b"\0"])
+def test_untracked_binary_does_not_leak_a_text_prefix(tmp_path: Path, content: bytes) -> None:
+    target = tmp_path / "binary.dat"
+    target.write_bytes(content)
+    assert chat_environment._read_untracked_patch_and_stats(target) == ("", 0, 0, False)
+
+
+@pytest.mark.asyncio
 async def test_untracked_patch_read_does_not_block_event_loop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -268,11 +290,11 @@ async def test_untracked_patch_read_does_not_block_event_loop(
     release = threading.Event()
     worker_threads: list[int] = []
 
-    def slow_read(target: Path) -> tuple[str, int, int]:
+    def slow_read(target: Path) -> tuple[str, int, int, bool]:
         worker_threads.append(threading.get_ident())
         started.set()
         release.wait(timeout=2)
-        return "+ready\n\n", 1, 0
+        return "+ready\n\n", 1, 0, False
 
     monkeypatch.setattr(chat_environment, "_read_untracked_patch_and_stats", slow_read)
     collector = ChatEnvironmentCollector(
@@ -295,7 +317,7 @@ async def test_untracked_patch_read_does_not_block_event_loop(
 
     await tick()
     release.set()
-    assert await task == ("+ready\n\n", 1, 0)
+    assert await task == ("+ready\n\n", 1, 0, False)
     assert event_loop_progressed is True
     assert len(worker_threads) == 1
     assert worker_threads[0] != threading.get_ident()
